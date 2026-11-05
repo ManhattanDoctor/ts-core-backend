@@ -406,9 +406,10 @@ export class TypeormUtil {
                 if (isJsonb) {
                     conditionKey += '::jsonb';
                     parameters[key] = JSON.stringify(value.value);
-                } else {
-                    conditionKey += `::${cast}[]`;
                 }
+                // Native arrays inherit their type from the left operand (varchar[],
+                // integer[], uuid[], etc.). Casting by the JS value can select an
+                // incompatible PostgreSQL array operator. JSON branches keep explicit casts.
                 break;
             case FilterableConditionType.NULL:
             case FilterableConditionType.NOT_NULL:
