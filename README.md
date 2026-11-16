@@ -8,27 +8,27 @@
 
 ## Содержание
 
-- [Возможности](#-возможности)
-- [Установка](#-установка)
-- [Быстрый старт](#-быстрый-старт)
-- [Архитектура](#️-архитектура)
-- [API Reference](#-api-reference)
-- [Конфигурация](#-конфигурация)
-- [Примеры использования](#-примеры-использования)
-- [Разработка](#️-разработка)
-- [Зависимости](#-зависимости)
+- [Возможности](#возможности)
+- [Установка](#установка)
+- [Быстрый старт](#быстрый-старт)
+- [Архитектура](#архитектура)
+- [API Reference](#api-reference)
+- [Конфигурация](#конфигурация)
+- [Примеры использования](#примеры-использования)
+- [Разработка](#разработка)
+- [Зависимости](#зависимости)
 
-## 🚀 Возможности
+## Возможности
 
-- **🏗️ Архитектура приложений** — базовые классы для создания приложений с поддержкой различных режимов работы
-- **🎮 Контроллеры** — абстрактные контроллеры с автоматической валидацией входных и выходных данных
-- **🗄️ Работа с БД** — интеграция с TypeORM, трансформеры для различных типов данных, утилиты для запросов
-- **📁 Файловые операции** — утилиты для работы с файлами, директориями, хэширования
-- **⚙️ Управление настройками** — централизованное хранение и доступ к настройкам через переменные окружения
-- **🔄 AMQP транспорт** — полная реализация обмена сообщениями через RabbitMQ с поддержкой команд, событий и ответов
-- **📊 Логирование** — интеграция с системой логирования из @ts-core/common
+- ** Архитектура приложений** — базовые классы для создания приложений с поддержкой различных режимов работы
+- ** Контроллеры** — абстрактные контроллеры с автоматической валидацией входных и выходных данных
+- ** Работа с БД** — интеграция с TypeORM, трансформеры для различных типов данных, утилиты для запросов
+- ** Файловые операции** — утилиты для работы с файлами, директориями, хэширования
+- ** Управление настройками** — централизованное хранение и доступ к настройкам через переменные окружения
+- ** AMQP транспорт** — полная реализация обмена сообщениями через RabbitMQ с поддержкой команд, событий и ответов
+- ** Логирование** — интеграция с системой логирования из @ts-core/common
 
-## 📦 Установка
+## Установка
 
 ```bash
 npm install @ts-core/backend
@@ -40,7 +40,7 @@ npm install @ts-core/backend
 npm install @ts-core/common typeorm amqplib
 ```
 
-## 🚀 Быстрый старт
+## Быстрый старт
 
 ```typescript
 import {
@@ -83,7 +83,7 @@ class App extends ModeApplication {
 new App().onApplicationBootstrap();
 ```
 
-## 🏗️ Архитектура
+## Архитектура
 
 ### Основные модули
 
@@ -99,7 +99,7 @@ class MyApplication extends ModeApplication<IMySettings> {
     constructor(settings: IMySettings, logger?: ILogger) {
         super('MyService', settings, logger);
     }
-    
+
     async onApplicationBootstrap(): Promise<void> {
         // Инициализация приложения
         await super.onApplicationBootstrap();
@@ -236,7 +236,7 @@ transport.listen('user.create').subscribe(command => {
 });
 ```
 
-## 📖 API Reference
+## API Reference
 
 ### TypeORM Transformers
 
@@ -381,6 +381,23 @@ async function getUsers(params: IPaginable<User>): Promise<IPagination<UserDto>>
 
 AMQP транспорт для микросервисной коммуникации.
 
+Требуется Node.js 18 или новее. `amqplib` поставляет собственные типы; отдельный `@types/amqplib` больше не нужен. `getConnection()` и `createConnection()` возвращают `ChannelModel` — объект подключения с методами создания каналов.
+
+Отправка использует publisher confirms; команды публикуются с `persistent: true`. Ответ и отложенная копия подтверждаются брокером до подтверждения исходной команды. При сбоях возможна повторная доставка: обработчики должны быть идемпотентными. Подтверждение публикации не означает завершение обработки получателем. Очереди отложенных повторов используют существующий механизм TTL/DLX; его гарантии зависят от конфигурации RabbitMQ.
+
+Счётчик повторов передаётся в заголовке `x-ts-core-waited`, срок ожидания считается от первоначального `timestamp` транспорта (миллисекунды). Для сохранения этих свойств все исполнители должны использовать обновлённый транспорт. Ожидающие запросы отклоняются при отключении. По умолчанию сохраняется завершение процесса; при `isExitApplicationOnDisconnect: false` приложение самостоятельно вызывает `connect()`, который восстанавливает подписки.
+
+Проверки исходников:
+
+```bash
+node_modules/.bin/tsc --noEmit --skipLibCheck
+node --test test/amqp.test.cjs
+AMQP_TEST_PORT=25672 node --test test/amqp.integration.test.cjs
+```
+
+Интеграционный тест использует только локальный RabbitMQ и собственный префикс очередей. Для проверки перезапуска выделенного тестового контейнера дополнительно задаётся `AMQP_TEST_CONTAINER=ts-core-amqp-test-20261116`.
+
+
 #### Конфигурация
 
 ```typescript
@@ -467,7 +484,7 @@ transport.listen<INotifyUserCommand>('NotifyUserCommand').subscribe(command => {
 | `hashByUrl(url, algorithm?, digest?)` | Хэширование по URL |
 | `hashByPath(path, algorithm?, digest?)` | Хэширование файла |
 
-## 🔧 Конфигурация
+## Конфигурация
 
 ### Переменные окружения
 
@@ -501,7 +518,7 @@ PROMETHEUS_PATH=/metrics
 PROMETHEUS_PORT=9090
 ```
 
-## 📚 Примеры использования
+## Примеры использования
 
 ### Создание простого приложения
 
@@ -525,7 +542,7 @@ class MyApplication extends ModeApplication<IAppSettings> {
         const settings = new AppSettings();
         super('MyService', settings);
     }
-    
+
     async onApplicationBootstrap(): Promise<void> {
         await super.onApplicationBootstrap();
         // Инициализация сервисов
@@ -559,14 +576,14 @@ class UserController extends DefaultController<IUserRequest, IUserResponse> {
         const user = await this.createUser(params);
         return user;
     }
-    
+
     private async createUser(data: IUserRequest): Promise<IUserResponse> {
         // Логика создания пользователя
     }
 }
 ```
 
-## 🛠️ Разработка
+## Разработка
 
 ### Сборка проекта
 
@@ -589,7 +606,7 @@ make publish_minor    # minor версия
 make publish_major    # major версия
 ```
 
-## 📋 Зависимости
+## Зависимости
 
 ### Runtime Dependencies
 
@@ -597,7 +614,7 @@ make publish_major    # major версия
 |-------|--------|------------|
 | `@ts-core/common` | ~3.0.62 | Общие утилиты, интерфейсы, базовые классы |
 | `typeorm` | ^0.3.7 | ORM для работы с базами данных |
-| `amqplib` | ^0.8.0 | Клиент для AMQP (RabbitMQ) |
+| `amqplib` | ^2.4.0 | Клиент для AMQP (RabbitMQ) |
 | `dotenv` | ^14.2.0 | Загрузка переменных окружения |
 | `date-fns` | ^2.28.0 | Работа с датами |
 
@@ -608,7 +625,7 @@ make publish_major    # major версия
 | `@types/amqplib` | ^0.8.2 | TypeScript типы для amqplib |
 | `gulp-npm-module-publisher` | ^3.0.5 | Публикация пакета |
 
-## 📁 Структура проекта
+## Структура проекта
 
 ```
 src/
@@ -645,7 +662,7 @@ src/
 └── public-api.ts          # Точка входа (экспорты)
 ```
 
-## 🔄 Dual Module Support
+## Dual Module Support
 
 Библиотека поддерживает как ESM, так и CommonJS:
 
@@ -662,17 +679,17 @@ src/
 }
 ```
 
-## 📄 Лицензия
+## Лицензия
 
 ISC License
 
-## 👨‍💻 Автор
+## Автор
 
-**Renat Gubaev**  
-Email: renat.gubaev@gmail.com  
+**Renat Gubaev**
+Email: renat.gubaev@gmail.com
 GitHub: [@ManhattanDoctor](https://github.com/ManhattanDoctor)
 
-## 🔗 Ссылки
+## Ссылки
 
 - [Репозиторий](https://github.com/ManhattanDoctor/ts-core-backend)
 - [NPM пакет](https://www.npmjs.com/package/@ts-core/backend)

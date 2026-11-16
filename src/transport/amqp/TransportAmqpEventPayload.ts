@@ -20,6 +20,10 @@ export class TransportAmqpEventPayload<U = any> implements ITransportEvent<U> {
             throw new TransportInvalidDataError(`Invalid payload: ${error.message}`, content);
         }
 
+        if (!_.isPlainObject(data)) {
+            throw new TransportInvalidDataError('Invalid payload: expected an object', content);
+        }
+
         let payload = TransformUtil.toClass<TransportAmqpEventPayload<U>>(TransportAmqpEventPayload, data);
         ValidateUtil.validate(payload);
         return new TransportEvent(payload.name, payload.data, payload.uid);

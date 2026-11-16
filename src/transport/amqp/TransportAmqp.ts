@@ -21,7 +21,7 @@ import {
     ITransportCommandRequest
 } from '@ts-core/common';
 import * as amqp from 'amqplib';
-import { Channel, Replies, Connection, Message } from 'amqplib';
+import { Channel, ConfirmChannel, Options, Replies, ChannelModel, Message } from 'amqplib';
 import * as _ from 'lodash';
 import { Observable } from 'rxjs';
 import { IAmqpSettings } from '../../settings';
@@ -40,6 +40,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     private static QUEUE_WAIT = 'QUEUE_WAIT';
+    private static HEADER_WAITED = 'x-ts-core-waited';
     private static QUEUE_REPLY = 'QUEUE_REPLY';
 
     private static EXCHANGE_DEAD = 'EXCHANGE_DEAD';
@@ -53,13 +54,14 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     private uid: string;
-    private queueOrExchanger: Map<string, PromiseHandler<string, ExtendedError<void>>>;
+    private drains: WeakMap<Channel, Promise<void>>;
+    private queueOrExchanger: Map<(name: string, ...params: Array<any>) => Promise<string>, Map<string, PromiseHandler<string, ExtendedError<void>>>>;
 
     private connectionPromise: PromiseHandler<void, ExtendedError>;
     private connectionAttempts: number;
 
     private _channel: Channel;
-    private _connection: Connection;
+    private _connection: ChannelModel;
     private _isConnected: boolean;
 
     // --------------------------------------------------------------------------
@@ -71,6 +73,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     constructor(logger: ILogger, settings: ITransportAmqpSettings, context?: string) {
         super(logger, settings, context);
         this.uid = TraceUtil.generate();
+        this.drains = new WeakMap();
         this.queueOrExchanger = new Map();
     }
 
@@ -116,10 +119,14 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
             error = ExtendedError.create(error);
         }
 
-        this.queueOrExchanger.forEach(item => item.reject(error));
+        this.queueOrExchanger.forEach(items => items.forEach(item => item.reject(error)));
         this.queueOrExchanger.clear();
 
-        this.requests.forEach((item) => this.channel.nack(item.message, false, true));
+        // Closing the channel returns unacknowledged messages to the broker.
+        this.promises.forEach(item => {
+            item.command.response(error || new ExtendedError('Transport disconnected'));
+            this.commandProcessed(item.command);
+        });
         this.requests.clear();
 
         if (!_.isNil(this.connectionPromise)) {
@@ -144,7 +151,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     public send<U>(command: ITransportCommand<U>, options?: ITransportCommandOptions): void {
-        this.requestSend(command, this.getCommandOptions(command, options), false);
+        this.requestSend(command, this.getCommandOptions(command, options), false).catch(error => this.error(error));
     }
 
     public async sendListen<U, V>(command: ITransportCommandAsync<U, V>, options?: ITransportCommandOptions): Promise<V> {
@@ -156,8 +163,14 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
 
         let handler = PromiseHandler.create<V, ExtendedError>();
         this.promises.set(command.id, { command, handler, options });
-        await this.requestSend(command, options, true);
         this.commandTimeoutAdd(command, options);
+        this.requestSend(command, options, true).catch(error => {
+            if (this.promises?.get(command.id)?.handler !== handler) {
+                return;
+            }
+            command.response(ExtendedError.create(error));
+            this.commandProcessed(command);
+        });
 
         return handler.promise;
     }
@@ -197,7 +210,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         }
 
         let item = super.listen<U>(name);
-        this.createIfNeed(this.listenQueueForRequest, this.createQueueName(name));
+        this.createIfNeed(this.listenQueueForRequest, this.createQueueName(name)).catch(error => this.error(error));
         return item;
     }
 
@@ -212,13 +225,12 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
             return;
         }
 
-        this.channel.nack(request.message, false, false);
-        this.waitSend(command, request.waitDelay, request.message);
+        this.waitSend(command, request.waitDelay, request.message).catch(error => this.error(error));
     }
 
     public dispatch<T>(event: ITransportEvent<T>): void {
         TraceUtil.addIfNeed(event);
-        this.eventSend(event);
+        this.eventSend(event).catch(error => this.error(error));
     }
 
     public destroy(): void {
@@ -238,29 +250,33 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
 
     public async purge(command: string): Promise<Replies.PurgeQueue> {
         let connection = await this.createConnection();
-        let channel = await connection.createChannel();
         let queue = this.createQueueName(command);
         try {
+            let channel = await connection.createChannel();
             let item = await channel.purgeQueue(queue);
             return item;
         } catch (error) {
             return { messageCount: 0 };
+        } finally {
+            await connection.close();
         }
     }
 
     public async check(command: string): Promise<Replies.AssertQueue> {
         let connection = await this.createConnection();
-        let channel = await connection.createChannel();
         let queue = this.createQueueName(command);
         try {
+            let channel = await connection.createChannel();
             let item = await channel.checkQueue(queue);
             return item;
         } catch (error) {
             return { queue, consumerCount: 0, messageCount: 0 };
+        } finally {
+            await connection.close();
         }
     }
 
-    public async createConnection(): Promise<Connection> {
+    public async createConnection(): Promise<ChannelModel> {
         return amqp.connect(this.createConnectionUrl(this.settings));
     }
 
@@ -269,6 +285,55 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     //  Send Methods
     //
     // --------------------------------------------------------------------------
+
+    protected async publish(exchange: string, key: string, content: Buffer, options: Options.Publish): Promise<void> {
+        let channel = this.channel as ConfirmChannel;
+        while (this.drains.has(channel)) {
+            await this.drains.get(channel);
+        }
+
+        let drain: Promise<void> = null;
+        let confirmation = new Promise<void>((resolve, reject) => {
+            let isDrained = channel.publish(exchange, key, content, options, error => {
+                // amqplib also rejects pending confirms when the channel closes.
+                if (!_.isNil(error)) {
+                    reject(error);
+                } else {
+                    resolve();
+                }
+            });
+            if (!isDrained) {
+                drain = this.waitDrain(channel);
+            }
+        });
+        await Promise.all([confirmation, drain]);
+    }
+
+    protected waitDrain(channel: Channel): Promise<void> {
+        if (this.drains.has(channel)) {
+            return this.drains.get(channel);
+        }
+        let promise = new Promise<void>((resolve, reject) => {
+            let complete = (error?: Error): void => {
+                channel.off('close', closed);
+                channel.off('error', complete);
+                channel.off('drain', drained);
+                this.drains.delete(channel);
+                if (!_.isNil(error)) {
+                    reject(error);
+                } else {
+                    resolve();
+                }
+            };
+            let closed = (): void => complete(new ExtendedError('Channel closed before buffer drained'));
+            let drained = (): void => complete();
+            channel.once('close', closed);
+            channel.once('error', complete);
+            channel.once('drain', drained);
+        });
+        this.drains.set(channel, promise);
+        return promise;
+    }
 
     protected async requestSend<U>(command: ITransportCommand<U>, options: ITransportCommandOptions, isNeedReply: boolean): Promise<void> {
         if (!this.isConnected) {
@@ -287,9 +352,9 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         let content = Buffer.from(TransformUtil.fromJSON(TransformUtil.fromClass(request.payload)), 'utf-8');
 
         try {
-            await this.channel.sendToQueue(queue, content, request);
+            await this.publish('', queue, content, request);
         } catch (error) {
-            this.error(new ExtendedError(`Unable to send "${command.name}" command request: ${error.message}`));
+            throw new ExtendedError(`Unable to send "${command.name}" command request: ${error.message}`);
         }
     }
 
@@ -300,11 +365,13 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         let response = this.createResponseOptions(command, message);
         let content = Buffer.from(TransformUtil.fromJSON(TransformUtil.fromClass(response.payload)), 'utf-8');
 
+        let channel = this.channel;
         try {
-            await this.channel.sendToQueue(queue, content, response);
-            this.channel.ack(message);
+            await this.publish('', queue, content, response);
+            channel.ack(message);
         } catch (error) {
             this.error(new ExtendedError(`Unable to send "${command.name}" command response: ${error.message}`));
+            this.requeue(message, channel);
         }
     }
 
@@ -317,7 +384,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         let content = Buffer.from(TransformUtil.fromJSON(TransformUtil.fromClass(request.payload)), 'utf-8');
         let exchange = this.eventExchangeName;
         try {
-            await this.channel.publish(exchange, '', content);
+            await this.publish(exchange, '', content, request);
             this.logEvent(event, TransportLogType.EVENT_SENDED);
         } catch (error) {
             throw new ExtendedError(`Unable to send "${event.name}" event: ${error.message}`);
@@ -333,12 +400,37 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
 
         let queue = this.createQueueName(command.name);
         let waitExchange = this.createWaitExchangeName(waitDelay);
-        await this.createIfNeed(this.createExchangeForWait, waitExchange, waitDelay);
-
+        let channel = this.channel;
         try {
-            await this.channel.publish(waitExchange, queue, message.content, message.properties);
+            await this.createIfNeed(this.createExchangeForWait, waitExchange, waitDelay);
+            let request = this.requests.get(command.id);
+            let options: Options.Publish = {
+                ...message.properties,
+                headers: {
+                    ...message.properties.headers,
+                    [TransportAmqp.HEADER_WAITED]: (_.isNil(request) ? 0 : request.waited) + 1
+                }
+            };
+            await this.publish(waitExchange, queue, message.content, options);
+            channel.ack(message);
+            if (this.requests.get(command.id)?.message === message) {
+                this.requests.delete(command.id);
+            }
         } catch (error) {
-            this.complete(command, new ExtendedError(`Unable to send wait "${command.name}" command: ${error.message}`));
+            this.error(new ExtendedError(`Unable to send wait "${command.name}" command: ${error.message}`));
+            this.requeue(message, channel);
+        }
+    }
+
+    protected requeue(message: Message, channel: Channel): void {
+        // Closed channels return their unacknowledged messages automatically.
+        if (!this.isConnected || channel !== this.channel) {
+            return;
+        }
+        try {
+            channel.nack(message, false, true);
+        } catch (error) {
+            this.error(error);
         }
     }
 
@@ -409,7 +501,6 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
             payload = TransportAmqpResponsePayload.parse(message);
         } catch (error) {
             this.error(error);
-            this.channel.nack(message, false, false);
             return;
         }
 
@@ -447,16 +538,20 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     };
 
     protected checkRequestStorage<U>(command: ITransportCommand<U>, payload: TransportAmqpRequestPayload<U>, message: Message): ITransportAmqpCommandRequest {
+        let waited = message.properties?.headers?.[TransportAmqp.HEADER_WAITED];
+        let isWaitedValid = Number.isSafeInteger(waited) && waited >= 0;
         let item = this.requests.get(command.id);
         if (!_.isNil(item)) {
             item.message = message;
-            item.waited++;
+            item.waited = isWaitedValid ? waited : item.waited + 1;
             return item;
         }
 
-        item = ObjectUtil.copyProperties(payload.options, { waitCount: 0, isNeedReply: payload.isNeedReply, message, payload });
+        item = ObjectUtil.copyProperties(payload.options, { waited: 0, isNeedReply: payload.isNeedReply, message, payload });
+        item.waited = isWaitedValid ? waited : 0;
         if (payload.isNeedReply) {
-            item.expired = DateUtil.getDate(Date.now() + this.getCommandTimeoutDelay(command, payload.options));
+            let timestamp = message.properties?.timestamp;
+            item.expired = DateUtil.getDate((_.isNumber(timestamp) ? timestamp : Date.now()) + this.getCommandTimeoutDelay(command, payload.options));
         }
         this.requests.set(command.id, item);
         return item;
@@ -469,22 +564,31 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     protected async createIfNeed(builder: (name: string, ...params) => Promise<string>, name: string, ...params): Promise<string> {
-        if (!_.isNil(name) && this.queueOrExchanger.has(name)) {
-            return this.queueOrExchanger.get(name).promise;
+        let items = this.queueOrExchanger.get(builder);
+        if (_.isNil(items)) {
+            items = new Map();
+            this.queueOrExchanger.set(builder, items);
         }
+        if (items.has(name)) {
+            return items.get(name).promise;
+        }
+        let key = name;
 
         if (_.isEmpty(params)) {
             params = [];
         }
         params.unshift(name);
         let promise = PromiseHandler.create<string, ExtendedError<void>>();
+        items.set(key, promise);
         try {
             name = await builder.apply(this, params);
             promise.resolve(name);
         } catch (error) {
+            if (items.get(key) === promise) {
+                items.delete(key);
+            }
             promise.reject(ExtendedError.create(error));
         }
-        this.queueOrExchanger.set(name, promise);
         return promise.promise;
     }
 
@@ -542,6 +646,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         ObjectUtil.copyProperties(command, payload, ['id', 'name', 'request']);
 
         let request: ITransportAmqpRequestOptions = { payload };
+        request.persistent = true;
         request.contentType = 'application/json';
         request.contentEncoding = 'utf-8';
         request.timestamp = Date.now();
@@ -574,9 +679,9 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     }
 
     protected createConnectionUrl(settings: ITransportAmqpSettings): string {
-        let value = settings.amqpProtocol + '://' + settings.amqpUserName + ':' + settings.amqpPassword + '@' + settings.amqpHost + ':' + settings.amqpPort;
+        let value = settings.amqpProtocol + '://' + encodeURIComponent(settings.amqpUserName) + ':' + encodeURIComponent(settings.amqpPassword) + '@' + settings.amqpHost + ':' + settings.amqpPort;
         if (settings.amqpVhost !== '' && settings.amqpVhost !== '/') {
-            value += '/' + settings.amqpVhost;
+            value += '/' + encodeURIComponent(settings.amqpVhost);
         }
         return value;
     }
@@ -637,7 +742,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         return this.channel;
     }
 
-    public getConnection(): amqp.Connection {
+    public getConnection(): ChannelModel {
         return this.connection;
     }
 
@@ -648,24 +753,24 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         if (!_.isNil(this._channel)) {
             this._channel.off('error', this.channelErrorHandler);
             this._channel.off('close', this.channelClosedHandler);
-            this._channel.close();
+            this._channel.close().catch(error => this.debug(`Channel close: ${error.message}`));
         }
         this._channel = value;
         if (!_.isNil(this._channel)) {
             this._channel.on('error', this.channelErrorHandler);
             this._channel.on('close', this.channelClosedHandler);
-            this._channel.prefetch(1);
+            this._channel.prefetch(1).catch(error => this.error(error));
         }
     }
 
-    protected get connection(): Connection {
+    protected get connection(): ChannelModel {
         return this._connection;
     }
-    protected set connection(value: Connection) {
+    protected set connection(value: ChannelModel) {
         if (!_.isNil(this._connection)) {
             this._connection.off('error', this.connectionErrorHandler);
             this._connection.off('close', this.connectionClosedHandler);
-            this._connection.close();
+            this._connection.close().catch(error => this.debug(`Connection close: ${error.message}`));
         }
         this._connection = value;
         if (!_.isNil(this._connection)) {
@@ -681,15 +786,17 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     protected async reconnect(): Promise<void> {
-        let url = this.createConnectionUrl(this.settings);
-        this.debug(`Connecting to ${url}...`);
+        this.debug(`Connecting to ${this.settings.amqpHost}:${this.settings.amqpPort}...`);
 
         this.connectionAttempts++;
         try {
             this.connection = await this.createConnection();
-            this.channel = await this.connection.createChannel();
+            this.channel = await this.connection.createConfirmChannel();
             await this.createIfNeed(this.createExchangeForDead, this.deadExchangeName);
             await this.createIfNeed(this.listenQueueForEvents, this.eventExchangeName);
+            for (let name of this.listeners.keys()) {
+                await this.createIfNeed(this.listenQueueForRequest, this.createQueueName(name));
+            }
             this.connectionConnectCompleteHandler();
         } catch (error) {
             error = ExtendedError.create(error, TransportTimeoutError.ERROR_CODE);
