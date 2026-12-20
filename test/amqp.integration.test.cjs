@@ -10,7 +10,7 @@ const enabled = process.env.AMQP_TEST_PORT;
 const delay = ms => new Promise(resolve => setTimeout(resolve, ms));
 test('RabbitMQ: RPC, retries across workers, redelivery, reconnect and broker restart', { skip: !enabled, timeout: 90000 }, async () => {
     const prefix = `test.${process.pid}.${Date.now()}`;
-    const settings = { amqpProtocol: 'amqp', amqpHost: '127.0.0.1', amqpPort: Number(enabled), amqpUserName: 'guest', amqpPassword: 'guest', amqpVhost: '/', amqpQueuePrefix: prefix, isExitApplicationOnDisconnect: false, reconnectDelay: 200, reconnectMaxAttempts: 100, timeout: 5000 };
+    const settings = { amqpProtocol: 'amqp', amqpHost: '127.0.0.1', amqpPort: Number(enabled), amqpUserName: 'guest', amqpPassword: 'guest', amqpQueuePrefix: prefix, isExitApplicationOnDisconnect: false, reconnectDelay: 200, reconnectMaxAttempts: 100, timeout: 5000 };
     const caller = new TransportAmqp(logger, {...settings});
     const first = new TransportAmqp(logger, {...settings});
     const second = new TransportAmqp(logger, {...settings});

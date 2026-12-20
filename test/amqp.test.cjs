@@ -193,3 +193,11 @@ test('backpressure pauses subsequent sends and does not add listeners per reques
     transport._channel = null;
     transport.destroy();
 });
+test('omitted virtual host uses the broker default', () => {
+    const transport = create();
+    const settings = { amqpProtocol: 'amqp', amqpUserName: 'user', amqpPassword: 'pass', amqpHost: 'localhost', amqpPort: 5672 };
+    for (const amqpVhost of [undefined, '', '/']) {
+        assert.equal(transport.createConnectionUrl({ ...settings, amqpVhost }), 'amqp://user:pass@localhost:5672');
+    }
+    transport.destroy();
+});

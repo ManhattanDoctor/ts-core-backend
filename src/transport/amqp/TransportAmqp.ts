@@ -680,7 +680,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
 
     protected createConnectionUrl(settings: ITransportAmqpSettings): string {
         let value = settings.amqpProtocol + '://' + encodeURIComponent(settings.amqpUserName) + ':' + encodeURIComponent(settings.amqpPassword) + '@' + settings.amqpHost + ':' + settings.amqpPort;
-        if (settings.amqpVhost !== '' && settings.amqpVhost !== '/') {
+        if (!_.isEmpty(settings.amqpVhost) && settings.amqpVhost !== '/') {
             value += '/' + encodeURIComponent(settings.amqpVhost);
         }
         return value;
