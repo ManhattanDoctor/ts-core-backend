@@ -58,11 +58,11 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     private queueOrExchanger: Map<(name: string, ...params: Array<any>) => Promise<string>, Map<string, PromiseHandler<string, ExtendedError<void>>>>;
 
     private connectionPromise: PromiseHandler<void, ExtendedError>;
-    private connectionAttempts: number;
+    private reconnectTimer: ReturnType<typeof setTimeout>;
 
     private _channel: Channel;
     private _connection: ChannelModel;
-    private _isConnected: boolean;
+    private _isConnected: boolean = false;
 
     // --------------------------------------------------------------------------
     //
@@ -84,6 +84,9 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     public async connect(): Promise<void> {
+        if (this.isDestroyed) {
+            throw new ExtendedError('Unable to connect: transport is destroyed');
+        }
         if (_.isNil(this.settings)) {
             throw new ExtendedError(`Unable to connect: settings is nil`);
         }
@@ -91,10 +94,10 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
             this.settings.reconnectDelay = DateUtil.MILLISECONDS_SECOND;
         }
         if (!_.isNumber(this.settings.reconnectMaxAttempts)) {
-            this.settings.reconnectMaxAttempts = 10;
+            this.settings.reconnectMaxAttempts = this.settings.isAutoReconnect ? 0 : 10;
         }
         if (!_.isBoolean(this.settings.isExitApplicationOnDisconnect)) {
-            this.settings.isExitApplicationOnDisconnect = true;
+            this.settings.isExitApplicationOnDisconnect = !this.settings.isAutoReconnect;
         }
         if (!_.isBoolean(this.settings.isDisconnectOnChannelClose)) {
             this.settings.isDisconnectOnChannelClose = true;
@@ -108,38 +111,20 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         }
 
         this.connectionPromise = PromiseHandler.create();
-        this.connectionAttempts = 0;
-        this.reconnect();
+        void this.reconnect();
 
         return this.connectionPromise.promise;
     }
 
     public disconnect(error?: ExtendedError): void {
-        if (!_.isNil(error)) {
-            error = ExtendedError.create(error);
-        }
-
-        this.queueOrExchanger.forEach(items => items.forEach(item => item.reject(error)));
-        this.queueOrExchanger.clear();
-
-        // Closing the channel returns unacknowledged messages to the broker.
-        this.promises.forEach(item => {
-            item.command.response(error || new ExtendedError('Transport disconnected'));
-            this.commandProcessed(item.command);
-        });
-        this.requests.clear();
-
+        clearTimeout(this.reconnectTimer);
         if (!_.isNil(this.connectionPromise)) {
-            this.connectionPromise.reject(error);
+            this.connectionPromise.reject(error || new ExtendedError('Transport disconnected'));
             this.connectionPromise = null;
         }
-
-        this.channel = null;
-        this.connection = null;
-        this._isConnected = false;
-
-        if (this.settings.isExitApplicationOnDisconnect) {
-            this.log(`Exit application: disconnected`);
+        this.closeConnection(error);
+        if (this.settings.isExitApplicationOnDisconnect && !this.settings.isAutoReconnect) {
+            this.log('Exit application: disconnected');
             process.exit(0);
         }
     }
@@ -151,10 +136,16 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     // --------------------------------------------------------------------------
 
     public send<U>(command: ITransportCommand<U>, options?: ITransportCommandOptions): void {
+        if (this.settings.isAutoReconnect && !this.isConnected) {
+            throw new ExtendedError(`Unable to send "${command.name}" command: transport is not connected`);
+        }
         this.requestSend(command, this.getCommandOptions(command, options), false).catch(error => this.error(error));
     }
 
     public async sendListen<U, V>(command: ITransportCommandAsync<U, V>, options?: ITransportCommandOptions): Promise<V> {
+        if (this.settings.isAutoReconnect && !this.isConnected) {
+            throw new ExtendedError(`Unable to send "${command.name}" command: transport is not connected`);
+        }
         if (this.promises.has(command.id)) {
             return this.promises.get(command.id).handler.promise;
         }
@@ -176,6 +167,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     }
 
     public complete<U, V>(command: ITransportCommand<U>, result?: V | Error): void {
+        if (this.settings.isAutoReconnect && this.requests?.get(command.id)?.command !== command) return;
         if (!this.isConnected) {
             throw new ExtendedError(`Unable to complete "${command.name}" command: transport is not connected`);
         }
@@ -215,6 +207,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     }
 
     public wait<U>(command: ITransportCommand<U>): void {
+        if (this.settings.isAutoReconnect && this.requests?.get(command.id)?.command !== command) return;
         let request = this.requests.get(command.id);
         if (_.isNil(request)) {
             throw new ExtendedError(`Unable to wait "${command.name}" command: can't find request details`);
@@ -229,6 +222,9 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     }
 
     public dispatch<T>(event: ITransportEvent<T>): void {
+        if (this.settings.isAutoReconnect && !this.isConnected) {
+            throw new ExtendedError(`Unable to send "${event.name}" event: transport is not connected`);
+        }
         TraceUtil.addIfNeed(event);
         this.eventSend(event).catch(error => this.error(error));
     }
@@ -340,6 +336,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
             throw new ExtendedError(`Unable to send "${command.name}" command request: transport is not connected`);
         }
 
+        const channel = this.channel;
         this.logCommand(command, isNeedReply ? TransportLogType.REQUEST_SENDED : TransportLogType.REQUEST_NO_REPLY);
         this.observer.next(new ObservableData(LoadableEvent.STARTED, command));
 
@@ -349,6 +346,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         }
 
         let queue = await this.createIfNeed(this.createQueueForCommand, this.createQueueName(command.name));
+        if (channel !== this.channel) throw new ExtendedError('Channel changed before command publication');
         let content = Buffer.from(TransformUtil.fromJSON(TransformUtil.fromClass(request.payload)), 'utf-8');
 
         try {
@@ -542,12 +540,14 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         let isWaitedValid = Number.isSafeInteger(waited) && waited >= 0;
         let item = this.requests.get(command.id);
         if (!_.isNil(item)) {
+            item.command = command;
             item.message = message;
             item.waited = isWaitedValid ? waited : item.waited + 1;
             return item;
         }
 
         item = ObjectUtil.copyProperties(payload.options, { waited: 0, isNeedReply: payload.isNeedReply, message, payload });
+        item.command = command;
         item.waited = isWaitedValid ? waited : 0;
         if (payload.isNeedReply) {
             let timestamp = message.properties?.timestamp;
@@ -580,21 +580,24 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
         params.unshift(name);
         let promise = PromiseHandler.create<string, ExtendedError<void>>();
         items.set(key, promise);
-        try {
-            name = await builder.apply(this, params);
-            promise.resolve(name);
-        } catch (error) {
-            if (items.get(key) === promise) {
-                items.delete(key);
-            }
+        Promise.resolve().then(() => builder.apply(this, params)).then(value => promise.resolve(value), error => {
+            if (items.get(key) === promise) items.delete(key);
             promise.reject(ExtendedError.create(error));
-        }
+        });
         return promise.promise;
     }
 
     protected listenQueueForRequest = async (name: string): Promise<string> => {
         await this.createQueueForCommand(name);
-        await this.channel.consume(name, this.requestMessageReceived);
+        const channel = this.channel;
+        await channel.consume(name, message => {
+            if (channel !== this.channel) return;
+            if (this.isConnected) return this.requestMessageReceived(message);
+            // RabbitMQ can redeliver before the remaining consumers finish subscribing.
+            this.connectionPromise?.promise.then(() => {
+                if (channel === this.channel) this.requestMessageReceived(message);
+            }).catch(error => this.warn(error));
+        });
         return name;
     };
 
@@ -710,25 +713,24 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
 
     protected connectionErrorHandler = (error: any): void => {
         this.error(`Connection error ${!_.isNil(error) ? error.toString() : ''}`);
-        // this.disconnect(error);
     };
 
     protected connectionClosedHandler = (error: any): void => {
         this.error(`Connection closed ${!_.isNil(error) ? error.toString() : ''}`);
-        this.disconnect(error);
+        this.connectionLost(error);
     };
 
     protected channelErrorHandler = (error: any): void => {
         this.error(`Channel error: ${!_.isNil(error) ? error.toString() : ''}`);
         if (this.settings.isDisconnectOnChannelClose) {
-            this.disconnect(error);
+            this.connectionLost(error);
         }
     };
 
     protected channelClosedHandler = (error: any): void => {
         this.error(`Channel closed ${!_.isNil(error) ? error.toString() : ''}`);
         if (this.settings.isDisconnectOnChannelClose) {
-            this.disconnect(error);
+            this.connectionLost(error);
         }
     };
 
@@ -785,28 +787,77 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
     //
     // --------------------------------------------------------------------------
 
-    protected async reconnect(): Promise<void> {
-        this.debug(`Connecting to ${this.settings.amqpHost}:${this.settings.amqpPort}...`);
+    protected closeConnection(error?: ExtendedError): void {
+        if (!_.isNil(error)) {
+            error = ExtendedError.create(error);
+        }
 
-        this.connectionAttempts++;
+        this.queueOrExchanger.forEach(items => items.forEach(item => item.reject(error)));
+        this.queueOrExchanger.clear();
+
+        // Closing the channel returns unacknowledged messages to the broker.
+        this.promises.forEach(item => {
+            item.command.response(error || new ExtendedError('Transport disconnected'));
+            this.commandProcessed(item.command);
+        });
+        this.requests.clear();
+
+        this.channel = null;
+        this.connection = null;
+        this._isConnected = false;
+    }
+
+    protected connectionLost(error?: ExtendedError): void {
+        if (!this.settings.isAutoReconnect) {
+            this.disconnect(error);
+            return;
+        }
+        // During setup the pending channel operation rejects and owns the retry.
+        if (!this.isConnected) {
+            this.closeConnection(error);
+            return;
+        }
+        this.disconnect(error);
+        this.connect().catch(reason => {
+            if (!this.isDestroyed) this.warn(reason);
+        });
+    }
+
+    protected async reconnect(attempt: number = 0): Promise<void> {
+        const pending = this.connectionPromise;
+        this.debug(`Connecting to ${this.settings.amqpHost}:${this.settings.amqpPort}...`);
         try {
-            this.connection = await this.createConnection();
-            this.channel = await this.connection.createConfirmChannel();
+            const connection = await this.createConnection();
+            if (pending !== this.connectionPromise) {
+                await connection.close();
+                return;
+            }
+            this.connection = connection;
+            const channel = await connection.createConfirmChannel();
+            if (pending !== this.connectionPromise) return;
+            if (connection !== this.connection) throw new ExtendedError('Connection closed during setup');
+            this.channel = channel;
             await this.createIfNeed(this.createExchangeForDead, this.deadExchangeName);
+            if (pending !== this.connectionPromise) return;
             await this.createIfNeed(this.listenQueueForEvents, this.eventExchangeName);
             for (let name of this.listeners.keys()) {
+                if (pending !== this.connectionPromise) return;
                 await this.createIfNeed(this.listenQueueForRequest, this.createQueueName(name));
             }
+            if (pending !== this.connectionPromise) return;
+            if (channel !== this.channel) throw new ExtendedError('Channel closed during setup');
             this.connectionConnectCompleteHandler();
         } catch (error) {
+            if (pending !== this.connectionPromise) return;
             error = ExtendedError.create(error, TransportTimeoutError.ERROR_CODE);
-            if (this.connectionAttempts > this.settings.reconnectMaxAttempts) {
+            const unlimited = this.settings.isAutoReconnect && this.settings.reconnectMaxAttempts === 0;
+            if (!unlimited && attempt >= this.settings.reconnectMaxAttempts) {
                 this.connectionConnectErrorHandler(error);
                 return;
             }
-            await PromiseHandler.delay(this.settings.reconnectDelay);
-            this.debug(`Trying to reconnect (attempt ${this.connectionAttempts}): ${error.message}`);
-            this.reconnect();
+            this.closeConnection(error);
+            this.debug(`Trying to reconnect (attempt ${attempt + 1}): ${error.message}`);
+            this.reconnectTimer = setTimeout(() => this.reconnect(attempt + 1), this.settings.reconnectDelay);
         }
     }
 
@@ -838,6 +889,7 @@ export class TransportAmqp extends Transport<ITransportAmqpSettings, ITransportC
 export interface ITransportAmqpSettings extends IAmqpSettings, ITransportSettings {
     amqpQueuePrefix?: string;
 
+    isAutoReconnect?: boolean;
     reconnectDelay?: number;
     reconnectMaxAttempts?: number;
     isDisconnectOnChannelClose?: boolean;
@@ -845,6 +897,7 @@ export interface ITransportAmqpSettings extends IAmqpSettings, ITransportSetting
 }
 
 interface ITransportAmqpCommandRequest extends ITransportCommandRequest {
+    command: ITransportCommand<any>;
     message: Message;
     payload: TransportAmqpRequestPayload;
 }

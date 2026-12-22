@@ -77,3 +77,34 @@ test('RabbitMQ: RPC, retries across workers, redelivery, reconnect and broker re
         for (const transport of transports) transport.destroy();
     }
 });
+
+test('RabbitMQ automatically restores commands and events after the underlying connection closes', { skip: !enabled, timeout: 20000 }, async () => {
+    const { TransportEvent } = require('@ts-core/common');
+    const settings = { amqpProtocol: 'amqp', amqpHost: '127.0.0.1', amqpPort: Number(enabled), amqpUserName: 'guest',
+        amqpPassword: 'guest', amqpQueuePrefix: 'recovery.' + process.pid + '.' + Date.now(),
+        isAutoReconnect: true, reconnectDelay: 50, reconnectMaxAttempts: 10, timeout: 3000 };
+    const caller = new TransportAmqp(logger, { ...settings });
+    const worker = new TransportAmqp(logger, { ...settings });
+    const events = [];
+    try {
+        await Promise.all([caller.connect(), worker.connect()]);
+        worker.listen('echo').subscribe(command => worker.complete(command, command.request));
+        worker.getDispatcher('changed').subscribe(event => events.push(event.data));
+        assert.equal(await caller.sendListen(new TransportCommandAsync('echo', 1)), 1);
+        for (const index of [2, 3]) {
+            const previous = worker.getConnection();
+            await previous.close();
+            const deadline = Date.now() + 5000;
+            while ((!worker.isConnected || worker.getConnection() === previous) && Date.now() < deadline) await delay(20);
+            assert.ok(worker.isConnected);
+            assert.notEqual(worker.getConnection(), previous);
+            caller.dispatch(new TransportEvent('changed', { index }));
+            assert.equal(await caller.sendListen(new TransportCommandAsync('echo', index)), index);
+            while (events.length < index - 1 && Date.now() < deadline) await delay(20);
+        }
+        assert.deepEqual(events, [{ index: 2 }, { index: 3 }]);
+    } finally {
+        worker.destroy();
+        caller.destroy();
+    }
+});

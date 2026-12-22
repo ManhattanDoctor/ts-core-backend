@@ -1,6 +1,10 @@
 build:
 	gulp --cwd node_modules/gulp-npm-module-publisher build
 
+.PHONY: test
+test: build
+	node --test --test-concurrency=1 test/*.test.cjs
+
 clean:
 	gulp --cwd node_modules/gulp-npm-module-publisher clean
 

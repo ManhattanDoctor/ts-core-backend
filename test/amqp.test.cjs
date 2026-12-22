@@ -201,3 +201,110 @@ test('omitted virtual host uses the broker default', () => {
     }
     transport.destroy();
 });
+
+function automatic(settings = {}) {
+    return new TransportAmqp(logger, { amqpQueuePrefix: 'test', isAutoReconnect: true,
+        reconnectDelay: 5, reconnectMaxAttempts: 0, ...settings });
+}
+
+function connection() {
+    const channel = Object.assign(new EventEmitter(), {
+        prefetch: async () => {}, close: async () => {}, assertExchange: async () => {},
+        assertQueue: async () => ({ queue: 'events' }), bindQueue: async () => {}, consume: async () => {}
+    });
+    return Object.assign(new EventEmitter(), { createConfirmChannel: async () => channel, close: async () => {} });
+}
+
+test('automatic reconnect shares one retry loop, fails offline sends and stops on explicit disconnect', async () => {
+    const transport = automatic();
+    let attempts = 0;
+    transport.createConnection = async () => {
+        attempts++;
+        if (attempts > 1 && attempts < 5) throw new Error('offline');
+        return connection();
+    };
+    await transport.connect();
+    const previous = transport.getConnection();
+    transport.getChannel().emit('close');
+    previous.emit('close');
+    assert.equal(transport.isConnected, false);
+    assert.throws(() => transport.send(new TransportCommandAsync('offline')), /not connected/);
+    assert.throws(() => transport.dispatch({ name: 'offline' }), /not connected/);
+    await assert.rejects(transport.sendListen(new TransportCommandAsync('offline')), /not connected/);
+    await Promise.all([transport.connect(), transport.connect()]);
+    assert.equal(attempts, 5);
+    assert.ok(transport.isConnected);
+    transport.disconnect();
+    await new Promise(resolve => setTimeout(resolve, 25));
+    assert.equal(attempts, 5);
+    transport.destroy();
+});
+
+test('zero retries keeps its original meaning without automatic reconnect', async () => {
+    const transport = automatic({ isAutoReconnect: false, isExitApplicationOnDisconnect: false });
+    let count = 0;
+    transport.createConnection = async () => { count++; throw new Error('offline'); };
+    await assert.rejects(transport.connect(), /offline/);
+    assert.equal(count, 1);
+    transport.destroy();
+});
+
+test('finite retry budget includes only retries and a failed setup does not reuse stale subscriptions', async () => {
+    const transport = automatic({ reconnectMaxAttempts: 2 });
+    let count = 0;
+    transport.createConnection = async () => {
+        count++;
+        const item = connection();
+        (await item.createConfirmChannel()).consume = async () => { throw new Error('subscribe failed'); };
+        return item;
+    };
+    await assert.rejects(transport.connect(), /subscribe failed/);
+    assert.equal(count, 3);
+    assert.equal(transport.isConnected, false);
+    transport.destroy();
+});
+
+test('destroy cancels a scheduled retry and closes a late connection without reviving the transport', async () => {
+    const waiting = automatic({ reconnectDelay: 30 });
+    let attempts = 0;
+    waiting.createConnection = async () => { attempts++; throw new Error('offline'); };
+    const pending = assert.rejects(waiting.connect());
+    await new Promise(resolve => setImmediate(resolve));
+    waiting.destroy();
+    await pending;
+    await new Promise(resolve => setTimeout(resolve, 50));
+    assert.equal(attempts, 1);
+
+    const transport = automatic();
+    let resolve;
+    transport.createConnection = () => new Promise(done => { resolve = done; });
+    const connecting = assert.rejects(transport.connect());
+    transport.destroy();
+    let closed = false;
+    resolve({ close: async () => { closed = true; } });
+    await connecting;
+    assert.ok(closed);
+    assert.equal(transport.isConnected, false);
+});
+
+test('a late handler cannot acknowledge or defer the new delivery of the same command', async () => {
+    const transport = automatic();
+    transport.createConnection = async () => connection();
+    await transport.connect();
+    const first = new TransportCommandAsync('example');
+    const next = Object.assign(Object.create(Object.getPrototypeOf(first)), first);
+    const payload = { options: {}, isNeedReply: false };
+    transport.checkRequestStorage(first, payload, {});
+    transport.getConnection().emit('close');
+    await transport.connect();
+    const received = [];
+    transport.getChannel().ack = message => received.push(message);
+    const message = {};
+    transport.checkRequestStorage(next, payload, message);
+    transport.complete(first);
+    transport.wait(first);
+    assert.deepEqual(received, []);
+    transport.complete(next);
+    assert.deepEqual(received, [message]);
+    transport.destroy();
+});
