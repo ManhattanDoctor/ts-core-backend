@@ -574,6 +574,12 @@ class UserController extends DefaultController<IUserRequest, IUserResponse> {
 make build
 ```
 
+### Проверка импорта в Node.js
+
+```bash
+make test
+```
+
 ### Очистка
 
 ```bash
@@ -647,7 +653,8 @@ src/
 
 ## 🔄 Dual Module Support
 
-Библиотека поддерживает как ESM, так и CommonJS:
+В Node.js `import` и `require` загружают одну и ту же сборку CommonJS.
+Сборщики без условия `node` используют ESM для `import`.
 
 ```json
 {
@@ -655,6 +662,7 @@ src/
     "module": "./esm/public-api.js",
     "exports": {
         ".": {
+            "node": "./cjs/public-api.js",
             "import": "./esm/public-api.js",
             "require": "./cjs/public-api.js"
         }
