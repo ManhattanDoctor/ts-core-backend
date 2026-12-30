@@ -1,6 +1,10 @@
 build:
 	gulp --cwd node_modules/gulp-npm-module-publisher build
 
+.PHONY: test
+test: build
+	cd dist && node --input-type=module < ../test/node-entry.mjs
+
 clean:
 	gulp --cwd node_modules/gulp-npm-module-publisher clean
 

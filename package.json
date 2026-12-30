@@ -11,6 +11,7 @@
     "module": "./esm/public-api.js",
     "exports": {
         ".": {
+            "node": "./cjs/public-api.js",
             "import": "./esm/public-api.js",
             "require": "./cjs/public-api.js"
         }
